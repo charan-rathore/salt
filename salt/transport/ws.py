@@ -4,6 +4,7 @@ import multiprocessing
 import os
 import socket
 import time
+from urllib.parse import urlsplit
 
 import aiohttp
 import aiohttp.web
@@ -23,6 +24,27 @@ from salt.transport.tcp import (
 )
 
 log = logging.getLogger(__name__)
+
+
+def _master_host_headers(opts, url):
+    """Keep the resolved socket address and use the configured name for HTTP routing."""
+    master = opts.get("master")
+    master_ip = opts.get("master_ip")
+    if not isinstance(master, str) or not master or not master_ip:
+        return None
+
+    endpoint = urlsplit(url)
+    if endpoint.hostname != str(master_ip).strip("[]").lower():
+        return None
+    # IPv6 literals already have the correct bracketed authority in the URL.
+    if ":" in master or master.lower() == endpoint.hostname:
+        return None
+
+    authority = master.encode("idna").decode("ascii")
+    default_port = 443 if endpoint.scheme == "https" else 80
+    if endpoint.port is not None and endpoint.port != default_port:
+        authority = f"{authority}:{endpoint.port}"
+    return {"Host": authority}
 
 
 def _observe_late_task(task):
@@ -182,9 +204,14 @@ class PublishClient(salt.transport.base.PublishClient):
                         url = "https://ipc.saltproject.io/ws"
                     else:
                         url = "http://ipc.saltproject.io/ws"
+                headers = (
+                    _master_host_headers(self.opts, url)
+                    if self.host and self.port
+                    else None
+                )
                 log.debug("pub client connect %r %r", url, ctx)
                 ws = await asyncio.wait_for(
-                    session.ws_connect(url, ssl=ctx),
+                    session.ws_connect(url, ssl=ctx, headers=headers),
                     timeout if timeout is not None else 5,
                 )
                 # For SSL connections, give handshake time to complete and fail if invalid
@@ -781,6 +808,7 @@ class RequestClient(salt.transport.base.RequestClient):
             ctx = salt.transport.base.ssl_context(self.ssl, server_side=False)
 
         master_uri = self.opts.get("master_uri", "")
+        headers = None
         if master_uri.startswith("ipc://"):
             socket_path = master_uri[6:]
             connector = aiohttp.UnixConnector(path=socket_path)
@@ -789,9 +817,10 @@ class RequestClient(salt.transport.base.RequestClient):
         else:
             self.session = aiohttp.ClientSession()
             URL = self.get_master_uri(self.opts)
+            headers = _master_host_headers(self.opts, URL)
 
         log.debug("Connect to %s %s", URL, ctx)
-        self.ws = await self.session.ws_connect(URL, ssl=ctx)
+        self.ws = await self.session.ws_connect(URL, ssl=ctx, headers=headers)
 
     async def send(self, load, timeout=60):
         if self.sending or self._closing:
